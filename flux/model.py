@@ -34,12 +34,6 @@ class NAGFlux(Flux):
         transformer_options={},
         attn_mask: Tensor = None,
     ) -> Tensor:
-        if y is None:
-            vec_in_dim = getattr(self.params, 'vec_in_dim', None) if hasattr(self, 'params') and self.params else None
-            if vec_in_dim is None:
-                vec_in_dim = 768  # fallback default
-            y = torch.zeros((img.shape[0], vec_in_dim), device=img.device, dtype=img.dtype)
-
         patches_replace = transformer_options.get("patches_replace", {})
         if img.ndim != 3 or txt.ndim != 3:
             raise ValueError("Input img and txt tensors must have 3 dimensions.")
@@ -52,16 +46,33 @@ class NAGFlux(Flux):
                 vec = vec + self.guidance_in(timestep_embedding(guidance, 256).to(img.dtype))
 
         origin_bsz = len(txt) - len(img)
-        vec = torch.cat((vec, vec[-origin_bsz:]), dim=0)
+        if origin_bsz > 0:
+            vec = torch.cat((vec, vec[-origin_bsz:]), dim=0)
 
-        vec = vec + self.vector_in(y[:,:self.params.vec_in_dim])
+        if self.vector_in is not None and self.params.vec_in_dim is not None:
+            if y is None:
+                y = torch.zeros((img.shape[0], self.params.vec_in_dim), device=img.device, dtype=img.dtype)
+            vec = vec + self.vector_in(y[:, :self.params.vec_in_dim])
+        elif getattr(self.params, 'vec_in_dim', None) is not None:
+            if y is None:
+                y = torch.zeros((img.shape[0], self.params.vec_in_dim), device=img.device, dtype=img.dtype)
+
+        if self.txt_norm is not None:
+            txt = self.txt_norm(txt)
         txt = self.txt_in(txt)
+
+        vec_orig = vec
+        if self.params.global_modulation:
+            vec = (self.double_stream_modulation_img(vec_orig), self.double_stream_modulation_txt(vec_orig))
 
         if img_ids is not None:
             ids = torch.cat((txt_ids, img_ids), dim=1)
-            ids_negative = torch.cat((txt_ids_negative, img_ids[-origin_bsz:]), dim=1)
+            if origin_bsz > 0:
+                ids_negative = torch.cat((txt_ids_negative, img_ids[-origin_bsz:]), dim=1)
+                pe_negative = self.pe_embedder(ids_negative)
+            else:
+                pe_negative = None
             pe = self.pe_embedder(ids)
-            pe_negative = self.pe_embedder(ids_negative)
         else:
             pe = None
             pe_negative = None
@@ -76,7 +87,8 @@ class NAGFlux(Flux):
                                                    vec=args["vec"],
                                                    pe=args["pe"],
                                                    pe_negative=args["pe_negative"],
-                                                   attn_mask=args.get("attn_mask"))
+                                                   attn_mask=args.get("attn_mask"),
+                                                   transformer_options=args.get("transformer_options"))
                     return out
 
                 out = blocks_replace[("double_block", i)]({"img": img,
@@ -84,7 +96,8 @@ class NAGFlux(Flux):
                                                            "vec": vec,
                                                            "pe": pe,
                                                            "pe_negative": pe_negative,
-                                                           "attn_mask": attn_mask},
+                                                           "attn_mask": attn_mask,
+                                                           "transformer_options": transformer_options},
                                                           {"original_block": block_wrap})
                 txt = out["txt"]
                 img = out["img"]
@@ -94,7 +107,8 @@ class NAGFlux(Flux):
                                  vec=vec,
                                  pe=pe,
                                  pe_negative=pe_negative,
-                                 attn_mask=attn_mask)
+                                 attn_mask=attn_mask,
+                                 transformer_options=transformer_options)
 
             if control is not None: # Controlnet
                 control_i = control.get("input")
@@ -106,8 +120,12 @@ class NAGFlux(Flux):
         if img.dtype == torch.float16:
             img = torch.nan_to_num(img, nan=0.0, posinf=65504, neginf=-65504)
 
-        img = torch.cat((img, img[-origin_bsz:]), dim=0)
+        if origin_bsz > 0:
+            img = torch.cat((img, img[-origin_bsz:]), dim=0)
         img = torch.cat((txt, img), 1)
+
+        if self.params.global_modulation:
+            vec, _ = self.single_stream_modulation(vec_orig)
 
         for i, block in enumerate(self.single_blocks):
             if ("single_block", i) in blocks_replace:
@@ -117,18 +135,20 @@ class NAGFlux(Flux):
                                        vec=args["vec"],
                                        pe=args["pe"],
                                        pe_negative=args["pe_negative"],
-                                       attn_mask=args.get("attn_mask"))
+                                       attn_mask=args.get("attn_mask"),
+                                       transformer_options=args.get("transformer_options"))
                     return out
 
                 out = blocks_replace[("single_block", i)]({"img": img,
                                                            "vec": vec,
                                                            "pe": pe,
                                                            "pe_negative": pe_negative,
-                                                           "attn_mask": attn_mask},
+                                                           "attn_mask": attn_mask,
+                                                           "transformer_options": transformer_options},
                                                           {"original_block": block_wrap})
                 img = out["img"]
             else:
-                img = block(img, vec=vec, pe=pe, pe_negative=pe_negative, attn_mask=attn_mask)
+                img = block(img, vec=vec, pe=pe, pe_negative=pe_negative, attn_mask=attn_mask, transformer_options=transformer_options)
 
             if control is not None: # Controlnet
                 control_o = control.get("output")
@@ -137,10 +157,14 @@ class NAGFlux(Flux):
                     if add is not None:
                         img[:, txt.shape[1] :, ...] += add
 
-        img = img[:-origin_bsz]
+        if origin_bsz > 0:
+            img = img[:-origin_bsz]
         img = img[:, txt.shape[1] :, ...]
 
-        img = self.final_layer(img, vec[:-origin_bsz])  # (N, T, patch_size ** 2 * out_channels)
+        if origin_bsz > 0:
+            img = self.final_layer(img, vec_orig[:-origin_bsz])  # (N, T, patch_size ** 2 * out_channels)
+        else:
+            img = self.final_layer(img, vec_orig)
         return img
 
     def forward_orig_with_teacache(
@@ -162,12 +186,6 @@ class NAGFlux(Flux):
         coefficients = transformer_options.get("coefficients")
         cache_device = transformer_options.get("cache_device")
 
-        if y is None:
-            vec_in_dim = getattr(self.params, 'vec_in_dim', None) if hasattr(self, 'params') and self.params else None
-            if vec_in_dim is None:
-                vec_in_dim = 768  # fallback default
-            y = torch.zeros((img.shape[0], vec_in_dim), device=img.device, dtype=img.dtype)
-
         patches_replace = transformer_options.get("patches_replace", {})
         if img.ndim != 3 or txt.ndim != 3:
             raise ValueError("Input img and txt tensors must have 3 dimensions.")
@@ -180,16 +198,33 @@ class NAGFlux(Flux):
                 vec = vec + self.guidance_in(timestep_embedding(guidance, 256).to(img.dtype))
 
         origin_bsz = len(txt) - len(img)
-        vec = torch.cat((vec, vec[-origin_bsz:]), dim=0)
+        if origin_bsz > 0:
+            vec = torch.cat((vec, vec[-origin_bsz:]), dim=0)
 
-        vec = vec + self.vector_in(y[:,:self.params.vec_in_dim])
+        if self.vector_in is not None and self.params.vec_in_dim is not None:
+            if y is None:
+                y = torch.zeros((img.shape[0], self.params.vec_in_dim), device=img.device, dtype=img.dtype)
+            vec = vec + self.vector_in(y[:, :self.params.vec_in_dim])
+        elif getattr(self.params, 'vec_in_dim', None) is not None:
+            if y is None:
+                y = torch.zeros((img.shape[0], self.params.vec_in_dim), device=img.device, dtype=img.dtype)
+
+        if self.txt_norm is not None:
+            txt = self.txt_norm(txt)
         txt = self.txt_in(txt)
+
+        vec_orig = vec
+        if self.params.global_modulation:
+            vec = (self.double_stream_modulation_img(vec_orig), self.double_stream_modulation_txt(vec_orig))
 
         if img_ids is not None:
             ids = torch.cat((txt_ids, img_ids), dim=1)
-            ids_negative = torch.cat((txt_ids_negative, img_ids[-origin_bsz:]), dim=1)
+            if origin_bsz > 0:
+                ids_negative = torch.cat((txt_ids_negative, img_ids[-origin_bsz:]), dim=1)
+                pe_negative = self.pe_embedder(ids_negative)
+            else:
+                pe_negative = None
             pe = self.pe_embedder(ids)
-            pe_negative = self.pe_embedder(ids_negative)
         else:
             pe = None
             pe_negative = None
@@ -197,7 +232,10 @@ class NAGFlux(Flux):
         blocks_replace = patches_replace.get("dit", {})
 
         if enable_teacache:
-            img_mod1, _ = self.double_blocks[0].img_mod(vec)
+            if self.params.global_modulation:
+                img_mod1, _ = self.double_stream_modulation_img(vec_orig)
+            else:
+                img_mod1, _ = self.double_blocks[0].img_mod(vec)
             modulated_inp = self.double_blocks[0].img_norm1(img)
             modulated_inp = apply_mod(modulated_inp, (1 + img_mod1.scale), img_mod1.shift).to(cache_device)
 
@@ -235,7 +273,8 @@ class NAGFlux(Flux):
                                                        vec=args["vec"],
                                                        pe=args["pe"],
                                                        pe_negative=args["pe_negative"],
-                                                       attn_mask=args.get("attn_mask"))
+                                                       attn_mask=args.get("attn_mask"),
+                                                       transformer_options=args.get("transformer_options"))
                         return out
 
                     out = blocks_replace[("double_block", i)]({"img": img,
@@ -243,7 +282,8 @@ class NAGFlux(Flux):
                                                                "vec": vec,
                                                                "pe": pe,
                                                                "pe_negative": pe_negative,
-                                                               "attn_mask": attn_mask},
+                                                               "attn_mask": attn_mask,
+                                                               "transformer_options": transformer_options},
                                                               {"original_block": block_wrap})
                     txt = out["txt"]
                     img = out["img"]
@@ -253,7 +293,8 @@ class NAGFlux(Flux):
                                      vec=vec,
                                      pe=pe,
                                      pe_negative=pe_negative,
-                                     attn_mask=attn_mask)
+                                     attn_mask=attn_mask,
+                                     transformer_options=transformer_options)
 
                 if control is not None: # Controlnet
                     control_i = control.get("input")
@@ -265,8 +306,12 @@ class NAGFlux(Flux):
             if img.dtype == torch.float16:
                 img = torch.nan_to_num(img, nan=0.0, posinf=65504, neginf=-65504)
 
-            img = torch.cat((img, img[-origin_bsz:]), dim=0)
+            if origin_bsz > 0:
+                img = torch.cat((img, img[-origin_bsz:]), dim=0)
             img = torch.cat((txt, img), 1)
+
+            if self.params.global_modulation:
+                vec, _ = self.single_stream_modulation(vec_orig)
 
             for i, block in enumerate(self.single_blocks):
                 if ("single_block", i) in blocks_replace:
@@ -276,18 +321,20 @@ class NAGFlux(Flux):
                                            vec=args["vec"],
                                            pe=args["pe"],
                                            pe_negative=args["pe_negative"],
-                                           attn_mask=args.get("attn_mask"))
+                                           attn_mask=args.get("attn_mask"),
+                                           transformer_options=args.get("transformer_options"))
                         return out
 
                     out = blocks_replace[("single_block", i)]({"img": img,
                                                                "vec": vec,
                                                                "pe": pe,
                                                                "pe_negative": pe_negative,
-                                                               "attn_mask": attn_mask},
+                                                               "attn_mask": attn_mask,
+                                                               "transformer_options": transformer_options},
                                                               {"original_block": block_wrap})
                     img = out["img"]
                 else:
-                    img = block(img, vec=vec, pe=pe, pe_negative=pe_negative, attn_mask=attn_mask)
+                    img = block(img, vec=vec, pe=pe, pe_negative=pe_negative, attn_mask=attn_mask, transformer_options=transformer_options)
 
                 if control is not None: # Controlnet
                     control_o = control.get("output")
@@ -296,7 +343,8 @@ class NAGFlux(Flux):
                         if add is not None:
                             img[:, txt.shape[1] :, ...] += add
 
-            img = img[:-origin_bsz]
+            if origin_bsz > 0:
+                img = img[:-origin_bsz]
             img = img[:, txt.shape[1] :, ...]
 
         else:
@@ -305,7 +353,10 @@ class NAGFlux(Flux):
         if enable_teacache and should_calc:
             self.previous_residual = img.to(cache_device) - ori_img
 
-        img = self.final_layer(img, vec[:-origin_bsz])  # (N, T, patch_size ** 2 * out_channels)
+        if origin_bsz > 0:
+            img = self.final_layer(img, vec_orig[:-origin_bsz])  # (N, T, patch_size ** 2 * out_channels)
+        else:
+            img = self.final_layer(img, vec_orig)
         return img
 
     def forward_orig_with_wavespeed(
@@ -325,12 +376,6 @@ class NAGFlux(Flux):
         apply_prev_hidden_states_residual: Callable = None,
         set_buffer: Callable = None,
     ) -> Tensor:
-        if y is None:
-            vec_in_dim = getattr(self.params, 'vec_in_dim', None) if hasattr(self, 'params') and self.params else None
-            if vec_in_dim is None:
-                vec_in_dim = 768  # fallback default
-            y = torch.zeros((img.shape[0], vec_in_dim), device=img.device, dtype=img.dtype)
-
         patches_replace = transformer_options.get("patches_replace", {})
         if img.ndim != 3 or txt.ndim != 3:
             raise ValueError("Input img and txt tensors must have 3 dimensions.")
@@ -343,16 +388,33 @@ class NAGFlux(Flux):
                 vec = vec + self.guidance_in(timestep_embedding(guidance, 256).to(img.dtype))
 
         origin_bsz = len(txt) - len(img)
-        vec = torch.cat((vec, vec[-origin_bsz:]), dim=0)
+        if origin_bsz > 0:
+            vec = torch.cat((vec, vec[-origin_bsz:]), dim=0)
 
-        vec = vec + self.vector_in(y[:,:self.params.vec_in_dim])
+        if self.vector_in is not None and self.params.vec_in_dim is not None:
+            if y is None:
+                y = torch.zeros((img.shape[0], self.params.vec_in_dim), device=img.device, dtype=img.dtype)
+            vec = vec + self.vector_in(y[:, :self.params.vec_in_dim])
+        elif getattr(self.params, 'vec_in_dim', None) is not None:
+            if y is None:
+                y = torch.zeros((img.shape[0], self.params.vec_in_dim), device=img.device, dtype=img.dtype)
+
+        if self.txt_norm is not None:
+            txt = self.txt_norm(txt)
         txt = self.txt_in(txt)
+
+        vec_orig = vec
+        if self.params.global_modulation:
+            vec = (self.double_stream_modulation_img(vec_orig), self.double_stream_modulation_txt(vec_orig))
 
         if img_ids is not None:
             ids = torch.cat((txt_ids, img_ids), dim=1)
-            ids_negative = torch.cat((txt_ids_negative, img_ids[-origin_bsz:]), dim=1)
+            if origin_bsz > 0:
+                ids_negative = torch.cat((txt_ids_negative, img_ids[-origin_bsz:]), dim=1)
+                pe_negative = self.pe_embedder(ids_negative)
+            else:
+                pe_negative = None
             pe = self.pe_embedder(ids)
-            pe_negative = self.pe_embedder(ids_negative)
         else:
             pe = None
             pe_negative = None
@@ -381,7 +443,8 @@ class NAGFlux(Flux):
                                                    vec=args["vec"],
                                                    pe=args["pe"],
                                                    pe_negative=args["pe_negative"],
-                                                   attn_mask=args.get("attn_mask"))
+                                                   attn_mask=args.get("attn_mask"),
+                                                   transformer_options=args.get("transformer_options"))
                     return out
 
                 out = blocks_replace[("double_block", i)]({"img": img,
@@ -389,7 +452,8 @@ class NAGFlux(Flux):
                                                            "vec": vec,
                                                            "pe": pe,
                                                            "pe_negative": pe_negative,
-                                                           "attn_mask": attn_mask},
+                                                           "attn_mask": attn_mask,
+                                                           "transformer_options": transformer_options},
                                                           {"original_block": block_wrap})
                 txt = out["txt"]
                 img = out["img"]
@@ -399,7 +463,8 @@ class NAGFlux(Flux):
                                  vec=vec,
                                  pe=pe,
                                  pe_negative=pe_negative,
-                                 attn_mask=attn_mask)
+                                 attn_mask=attn_mask,
+                                 transformer_options=transformer_options)
 
             if control is not None: # Controlnet
                 control_i = control.get("input")
@@ -416,8 +481,12 @@ class NAGFlux(Flux):
             if img.dtype == torch.float16:
                 img = torch.nan_to_num(img, nan=0.0, posinf=65504, neginf=-65504)
 
-            img = torch.cat((img, img[-origin_bsz:]), dim=0)
+            if origin_bsz > 0:
+                img = torch.cat((img, img[-origin_bsz:]), dim=0)
             img = torch.cat((txt, img), 1)
+
+            if self.params.global_modulation:
+                vec, _ = self.single_stream_modulation(vec_orig)
 
             for i, block in enumerate(self.single_blocks):
                 if ("single_block", i) in blocks_replace:
@@ -427,18 +496,20 @@ class NAGFlux(Flux):
                                            vec=args["vec"],
                                            pe=args["pe"],
                                            pe_negative=args["pe_negative"],
-                                           attn_mask=args.get("attn_mask"))
+                                           attn_mask=args.get("attn_mask"),
+                                           transformer_options=args.get("transformer_options"))
                         return out
 
                     out = blocks_replace[("single_block", i)]({"img": img,
                                                                "vec": vec,
                                                                "pe": pe,
                                                                "pe_negative": pe_negative,
-                                                               "attn_mask": attn_mask},
+                                                               "attn_mask": attn_mask,
+                                                               "transformer_options": transformer_options},
                                                               {"original_block": block_wrap})
                     img = out["img"]
                 else:
-                    img = block(img, vec=vec, pe=pe, pe_negative=pe_negative, attn_mask=attn_mask)
+                    img = block(img, vec=vec, pe=pe, pe_negative=pe_negative, attn_mask=attn_mask, transformer_options=transformer_options)
 
                 if control is not None: # Controlnet
                     control_o = control.get("output")
@@ -447,7 +518,8 @@ class NAGFlux(Flux):
                         if add is not None:
                             img[:, txt.shape[1] :, ...] += add
 
-            img = img[:-origin_bsz]
+            if origin_bsz > 0:
+                img = img[:-origin_bsz]
             img = img[:, txt.shape[1] :, ...]
 
             img = img.contiguous()
@@ -457,7 +529,10 @@ class NAGFlux(Flux):
 
         torch._dynamo.graph_break()
 
-        img = self.final_layer(img, vec[:-origin_bsz])  # (N, T, patch_size ** 2 * out_channels)
+        if origin_bsz > 0:
+            img = self.final_layer(img, vec_orig[:-origin_bsz])  # (N, T, patch_size ** 2 * out_channels)
+        else:
+            img = self.final_layer(img, vec_orig)
         return img
 
     def forward(
@@ -482,24 +557,38 @@ class NAGFlux(Flux):
 
         h_len = ((h_orig + (patch_size // 2)) // patch_size)
         w_len = ((w_orig + (patch_size // 2)) // patch_size)
-        img, img_ids = self.process_img(x)
+        img, img_ids = self.process_img(x, transformer_options=transformer_options)
         img_tokens = img.shape[1]
         if ref_latents is not None:
             h = 0
             w = 0
+            index = 0
+            ref_latents_method = kwargs.get("ref_latents_method", self.params.default_ref_method)
             for ref in ref_latents:
-                h_offset = 0
-                w_offset = 0
-                if ref.shape[-2] + h > ref.shape[-1] + w:
-                    w_offset = w
+                if ref_latents_method == "index":
+                    index += self.params.ref_index_scale
+                    h_offset = 0
+                    w_offset = 0
+                elif ref_latents_method == "uxo":
+                    index = 0
+                    h_offset = h_len * patch_size + h
+                    w_offset = w_len * patch_size + w
+                    h += ref.shape[-2]
+                    w += ref.shape[-1]
                 else:
-                    h_offset = h
+                    index = 1
+                    h_offset = 0
+                    w_offset = 0
+                    if ref.shape[-2] + h > ref.shape[-1] + w:
+                        w_offset = w
+                    else:
+                        h_offset = h
+                    h = max(h, ref.shape[-2] + h_offset)
+                    w = max(w, ref.shape[-1] + w_offset)
 
-                kontext, kontext_ids = self.process_img(ref, index=1, h_offset=h_offset, w_offset=w_offset)
+                kontext, kontext_ids = self.process_img(ref, index=index, h_offset=h_offset, w_offset=w_offset, transformer_options=transformer_options)
                 img = torch.cat([img, kontext], dim=1)
                 img_ids = torch.cat([img_ids, kontext_ids], dim=1)
-                h = max(h, ref.shape[-2] + h_offset)
-                w = max(w, ref.shape[-1] + w_offset)
 
         apply_nag = check_nag_activation(transformer_options, nag_sigma_end)
         if apply_nag:
@@ -568,8 +657,15 @@ class NAGFlux(Flux):
                     block,
                 )
 
-            txt_ids = torch.zeros((bs, origin_context_len, 3), device=x.device, dtype=x.dtype)
-            txt_ids_negative = torch.zeros((nag_bsz, nag_negative_context_len, 3), device=x.device, dtype=x.dtype)
+            txt_ids = torch.zeros((bs, origin_context_len, len(self.params.axes_dim)), device=x.device, dtype=torch.float32)
+            if len(self.params.txt_ids_dims) > 0:
+                for i in self.params.txt_ids_dims:
+                    txt_ids[:, :, i] = torch.linspace(0, origin_context_len - 1, steps=origin_context_len, device=x.device, dtype=torch.float32)
+
+            txt_ids_negative = torch.zeros((nag_bsz, nag_negative_context_len, len(self.params.axes_dim)), device=x.device, dtype=torch.float32)
+            if len(self.params.txt_ids_dims) > 0:
+                for i in self.params.txt_ids_dims:
+                    txt_ids_negative[:, :, i] = torch.linspace(0, nag_negative_context_len - 1, steps=nag_negative_context_len, device=x.device, dtype=torch.float32)
             out = self.forward_orig(
                 img, img_ids, context, txt_ids, txt_ids_negative, timestep, y, guidance, control, transformer_options,
                      attn_mask=kwargs.get("attention_mask", None),
@@ -582,14 +678,17 @@ class NAGFlux(Flux):
                 block.forward = single_blocks_forward.pop(0)
 
         else:
-            txt_ids = torch.zeros((bs, context.shape[1], 3), device=x.device, dtype=x.dtype)
+            txt_ids = torch.zeros((bs, context.shape[1], len(self.params.axes_dim)), device=x.device, dtype=torch.float32)
+            if len(self.params.txt_ids_dims) > 0:
+                for i in self.params.txt_ids_dims:
+                    txt_ids[:, :, i] = torch.linspace(0, context.shape[1] - 1, steps=context.shape[1], device=x.device, dtype=torch.float32)
             out = self.forward_orig(
-                img, img_ids, context, txt_ids, timestep, y, guidance, control, transformer_options,
+                img, img_ids, context, txt_ids, None, timestep, y, guidance, control, transformer_options,
                 attn_mask=kwargs.get("attention_mask", None),
             )
 
         out = out[:, :img_tokens]
-        return rearrange(out, "b (h w) (c ph pw) -> b c (h ph) (w pw)", h=h_len, w=w_len, ph=2, pw=2)[:, :, :h_orig, :w_orig]
+        return rearrange(out, "b (h w) (c ph pw) -> b c (h ph) (w pw)", h=h_len, w=w_len, ph=self.patch_size, pw=self.patch_size)[:, :, :h_orig, :w_orig]
 
 
 class NAGFluxSwitch(NAGSwitch):
@@ -598,7 +697,7 @@ class NAGFluxSwitch(NAGSwitch):
             partial(
                 NAGFlux.forward,
                 nag_negative_context=self.nag_negative_cond[0][0],
-                nag_negative_y=self.nag_negative_cond[0][1]["pooled_output"],
+                nag_negative_y=self.nag_negative_cond[0][1].get("pooled_output"),
                 nag_sigma_end=self.nag_sigma_end,
             ),
             self.model,
