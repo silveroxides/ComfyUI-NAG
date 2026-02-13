@@ -34,6 +34,7 @@ from comfy.ldm.wan.model import WanModel, VaceWanModel
 from comfy.ldm.hunyuan_video.model import HunyuanVideo
 from comfy.ldm.hidream.model import HiDreamImageTransformer2DModel
 from comfy.ldm.qwen_image.model import QwenImageTransformer2DModel
+from comfy.ldm.lumina.model import NextDiT
 
 from .flux.model import NAGFluxSwitch
 from .chroma.model import NAGChromaSwitch
@@ -43,6 +44,7 @@ from .wan.model import NAGWanModelSwitch
 from .hunyuan_video.model import NAGHunyuanVideoSwitch
 from .hidream.model import NAGHiDreamImageTransformer2DModelSwitch
 from .qwen.model import NAGQwenImageTransformer2DModelSwitch
+from .lumina2.model import NAGNextDiTSwitch
 
 
 def sample_with_nag(
@@ -141,6 +143,8 @@ class NAGCFGGuider(CFGGuider):
                 switcher_cls = NAGHiDreamImageTransformer2DModelSwitch
             elif model_type == QwenImageTransformer2DModel:
                 switcher_cls = NAGQwenImageTransformer2DModelSwitch
+            elif model_type == NextDiT:
+                switcher_cls = NAGNextDiTSwitch
             else:
                 raise ValueError(
                     f"Model type {model_type} is not support for NAGCFGGuider"
