@@ -35,7 +35,10 @@ class NAGFlux(Flux):
         attn_mask: Tensor = None,
     ) -> Tensor:
         if y is None:
-            y = torch.zeros((img.shape[0], self.params.vec_in_dim), device=img.device, dtype=img.dtype)
+            vec_in_dim = getattr(self.params, 'vec_in_dim', None) if hasattr(self, 'params') and self.params else None
+            if vec_in_dim is None:
+                vec_in_dim = 768  # fallback default
+            y = torch.zeros((img.shape[0], vec_in_dim), device=img.device, dtype=img.dtype)
 
         patches_replace = transformer_options.get("patches_replace", {})
         if img.ndim != 3 or txt.ndim != 3:
@@ -162,7 +165,10 @@ class NAGFlux(Flux):
         cache_device = transformer_options.get("cache_device")
 
         if y is None:
-            y = torch.zeros((img.shape[0], self.params.vec_in_dim), device=img.device, dtype=img.dtype)
+            vec_in_dim = getattr(self.params, 'vec_in_dim', None) if hasattr(self, 'params') and self.params else None
+            if vec_in_dim is None:
+                vec_in_dim = 768  # fallback default
+            y = torch.zeros((img.shape[0], vec_in_dim), device=img.device, dtype=img.dtype)
 
         patches_replace = transformer_options.get("patches_replace", {})
         if img.ndim != 3 or txt.ndim != 3:
@@ -324,7 +330,10 @@ class NAGFlux(Flux):
         set_buffer: Callable = None,
     ) -> Tensor:
         if y is None:
-            y = torch.zeros((img.shape[0], self.params.vec_in_dim), device=img.device, dtype=img.dtype)
+            vec_in_dim = getattr(self.params, 'vec_in_dim', None) if hasattr(self, 'params') and self.params else None
+            if vec_in_dim is None:
+                vec_in_dim = 768  # fallback default
+            y = torch.zeros((img.shape[0], vec_in_dim), device=img.device, dtype=img.dtype)
 
         patches_replace = transformer_options.get("patches_replace", {})
         if img.ndim != 3 or txt.ndim != 3:
@@ -504,7 +513,8 @@ class NAGFlux(Flux):
             origin_context_len = context.shape[1]
             nag_bsz, nag_negative_context_len = nag_negative_context.shape[:2]
             context = cat_context(context, nag_negative_context, trim_context=True)
-            y = torch.cat((y, nag_negative_y.to(y)), dim=0)
+            if nag_negative_y is not None and y is not None:
+                y = torch.cat((y, nag_negative_y.to(y)), dim=0)
             context_pad_len = context.shape[1] - origin_context_len
             nag_pad_len = context.shape[1] - nag_negative_context_len
 
