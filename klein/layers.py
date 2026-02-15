@@ -104,14 +104,9 @@ class NAGKleinDoubleStreamBlock:
             img_v_neg = None
 
         # ===== Run attention for positive path =====
-        if self.flipped_img_txt:
-            q_pos = torch.cat((img_q, txt_q_positive), dim=2)
-            k_pos = torch.cat((img_k, txt_k_positive), dim=2)
-            v_pos = torch.cat((img_v, txt_v_positive), dim=2)
-        else:
-            q_pos = torch.cat((txt_q_positive, img_q), dim=2)
-            k_pos = torch.cat((txt_k_positive, img_k), dim=2)
-            v_pos = torch.cat((txt_v_positive, img_v), dim=2)
+        q_pos = torch.cat((txt_q_positive, img_q), dim=2)
+        k_pos = torch.cat((txt_k_positive, img_k), dim=2)
+        v_pos = torch.cat((txt_v_positive, img_v), dim=2)
 
         del txt_q_positive, txt_k_positive, txt_v_positive
         
@@ -120,14 +115,9 @@ class NAGKleinDoubleStreamBlock:
 
         # ===== Run attention for negative path (if exists) =====
         if origin_bsz > 0 and txt_q_negative is not None:
-            if self.flipped_img_txt:
-                q_neg = torch.cat((img_q_neg, txt_q_negative), dim=2)
-                k_neg = torch.cat((img_k_neg, txt_k_negative), dim=2)
-                v_neg = torch.cat((img_v_neg, txt_v_negative), dim=2)
-            else:
-                q_neg = torch.cat((txt_q_negative, img_q_neg), dim=2)
-                k_neg = torch.cat((txt_k_negative, img_k_neg), dim=2)
-                v_neg = torch.cat((txt_v_negative, img_v_neg), dim=2)
+            q_neg = torch.cat((txt_q_negative, img_q_neg), dim=2)
+            k_neg = torch.cat((txt_k_negative, img_k_neg), dim=2)
+            v_neg = torch.cat((txt_v_negative, img_v_neg), dim=2)
 
             del txt_q_negative, txt_k_negative, txt_v_negative
             del img_q_neg, img_k_neg, img_v_neg
@@ -141,28 +131,16 @@ class NAGKleinDoubleStreamBlock:
         del img_q, img_k, img_v, txt_q, txt_k, txt_v
 
         # Split attention outputs
-        if self.flipped_img_txt:
-            img_attn_pos = attn_pos[:, :img.shape[1]]
-            txt_attn_pos = attn_pos[:, img.shape[1]:]
-            if attn_neg is not None:
-                # Note: for negative, img portion size depends on origin_bsz slice
-                img_seq_len = img.shape[1]
-                img_attn_neg = attn_neg[:, :img_seq_len]
-                txt_attn_neg = attn_neg[:, img_seq_len:]
-            else:
-                img_attn_neg = None
-                txt_attn_neg = None
+        txt_seq_pos = attn_pos.shape[1] - img.shape[1]
+        txt_attn_pos = attn_pos[:, :txt_seq_pos]
+        img_attn_pos = attn_pos[:, txt_seq_pos:]
+        if attn_neg is not None:
+            txt_seq_neg = attn_neg.shape[1] - img.shape[1]
+            txt_attn_neg = attn_neg[:, :txt_seq_neg]
+            img_attn_neg = attn_neg[:, txt_seq_neg:]
         else:
-            txt_seq_pos = attn_pos.shape[1] - img.shape[1]
-            txt_attn_pos = attn_pos[:, :txt_seq_pos]
-            img_attn_pos = attn_pos[:, txt_seq_pos:]
-            if attn_neg is not None:
-                txt_seq_neg = attn_neg.shape[1] - img.shape[1]
-                txt_attn_neg = attn_neg[:, :txt_seq_neg]
-                img_attn_neg = attn_neg[:, txt_seq_neg:]
-            else:
-                img_attn_neg = None
-                txt_attn_neg = None
+            img_attn_neg = None
+            txt_attn_neg = None
 
         del attn_pos
         if attn_neg is not None:

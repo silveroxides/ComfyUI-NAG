@@ -66,40 +66,22 @@ class NAGDoubleStreamBlock(DoubleStreamBlock):
         img_k_negative = img_k[-origin_bsz:]
         img_v_negative = img_v[-origin_bsz:]
 
-        if self.flipped_img_txt:
-            # run actual attention
-            attn_negative = attention(
-                torch.cat((img_q_negative, txt_q_negative), dim=2),
-                torch.cat((img_k_negative, txt_k_negative), dim=2),
-                torch.cat((img_v_negative, txt_v_negative), dim=2),
-                pe=pe_negative, mask=attn_mask,
-            )
-            attn = attention(
-                torch.cat((img_q, txt_q), dim=2),
-                torch.cat((img_k, txt_k), dim=2),
-                torch.cat((img_v, txt_v), dim=2),
-                pe=pe, mask=attn_mask,
-            )
+        # run actual attention
+        attn_negative = attention(
+            torch.cat((txt_q_negative, img_q_negative), dim=2),
+            torch.cat((txt_k_negative, img_k_negative), dim=2),
+            torch.cat((txt_v_negative, img_v_negative), dim=2),
+            pe=pe_negative, mask=attn_mask,
+        )
+        attn = attention(
+            torch.cat((txt_q, img_q), dim=2),
+            torch.cat((txt_k, img_k), dim=2),
+            torch.cat((txt_v, img_v), dim=2),
+            pe=pe, mask=attn_mask,
+        )
 
-            img_attn_negative, txt_attn_negative = attn_negative[:, :img.shape[1]], attn_negative[:, img.shape[1]:]
-            img_attn, txt_attn = attn[:, : img.shape[1]], attn[:, img.shape[1]:]
-        else:
-            # run actual attention
-            attn_negative = attention(
-                torch.cat((txt_q_negative, img_q_negative), dim=2),
-                torch.cat((txt_k_negative, img_k_negative), dim=2),
-                torch.cat((txt_v_negative, img_v_negative), dim=2),
-                pe=pe_negative, mask=attn_mask,
-            )
-            attn = attention(
-                torch.cat((txt_q, img_q), dim=2),
-                torch.cat((txt_k, img_k), dim=2),
-                torch.cat((txt_v, img_v), dim=2),
-                pe=pe, mask=attn_mask,
-            )
-
-            txt_attn_negative, img_attn_negative = attn_negative[:, : txt.shape[1] - nag_pad_len], attn_negative[:, txt.shape[1] - nag_pad_len:]
-            txt_attn, img_attn = attn[:, : txt.shape[1] - context_pad_len], attn[:, txt.shape[1] - context_pad_len:]
+        txt_attn_negative, img_attn_negative = attn_negative[:, : txt.shape[1] - nag_pad_len], attn_negative[:, txt.shape[1] - nag_pad_len:]
+        txt_attn, img_attn = attn[:, : txt.shape[1] - context_pad_len], attn[:, txt.shape[1] - context_pad_len:]
 
         # NAG
         img_attn_positive = img_attn[-origin_bsz:]
